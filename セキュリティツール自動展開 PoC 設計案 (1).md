@@ -608,6 +608,78 @@ cat response.json
 - 通信経路: 外部システムから Lambda の API に届く経路を先に確認します。インターネットを通せない場合は、Lambda のインターフェイス VPC エンドポイントを使います（[Connecting inbound interface VPC endpoints for Lambda](https://docs.aws.amazon.com/us_en/lambda/latest/dg/configuration-vpc-endpoints.html)）。
 - 取り決め: イベントと返り値の JSON を仕様として固定します。項目を変えると外部システム側の改修が必要になるため、変更は双方で合わせます。
 
+## 外部から呼び出さず、日本側だけで自動展開する場合の設計
+
+サーバーが起動すると、子アカウントの State Manager が同じ SSM ドキュメントを自動で実行します。Lambda も外部からの呼び出しも不要で、アクセスキーの発行もありません。
+
+### State Manager とは
+
+State Manager は、Systems Manager の機能のひとつです。「どのサーバーに」「どの SSM ドキュメントを」「いつ実行するか」を登録しておくと、AWS が自動で実行します。この登録を「関連付け」と呼びます。追加料金はかかりません（[AWS Systems Manager State Manager](https://docs.aws.amazon.com/systems-manager/latest/userguide/systems-manager-state.html)）。
+
+関連付けに登録するのは、次の 3 つです。
+
+| 登録するもの | 今回の設定 | 意味 |
+| --- | --- | --- |
+| ドキュメント | `SecTools-Install`（踏み台から共有されたものを ARN で指定） | 何を実行するか |
+| ターゲット | タグ `SecTools` が `enabled` のサーバー | どのサーバーに実行するか |
+| スケジュール | 1 日 1 回（`rate(1 day)`） | いつ再実行するか |
+
+関連付けが実行されるタイミングは 3 つあります（[Understanding targets and rate controls in State Manager associations](https://docs.aws.amazon.com/systems-manager/latest/userguide/systems-manager-state-manager-targets-and-rate-controls.html)）。
+
+- 関連付けを作成した直後。すでに動いている対象サーバーに実行されます。
+- 対象のタグが付いた新しいサーバーが SSM に登録されたとき。これが「起動時の自動展開」にあたります。
+- スケジュールの時刻。入っていないサーバーがあれば、ここで入り直します。
+
+### 構成
+
+*Diagram: サーバーの起動をきっかけに、子アカウントの中だけで展開が完結する (構成図 · State Manager 方式、3 ステップ)*
+
+Lambda 関数と 2 つのロールがなくなり、子アカウントに関連付けが 1 つ増えるだけです。
+
+| 作るもの | Lambda で実行する方式 | State Manager の方式 |
+| --- | --- | --- |
+| S3 バケット、バケットポリシー（踏み台） | 必要 | 必要（変更なし） |
+| SSM ドキュメントと共有（踏み台） | 必要 | 必要（変更なし） |
+| EC2 用ロール（子） | 必要 | 必要（変更なし） |
+| Lambda 関数、Lambda 実行ロール（踏み台） | 必要 | 不要 |
+| 展開用ロール（子） | 必要 | 不要 |
+| 関連付け（子） | 不要 | 必要（追加） |
+
+### 子アカウントに追加する設定
+
+子アカウントに関連付けを 1 つ作ります。子アカウントの CloudShell で次を実行します（[create-association](https://docs.aws.amazon.com/cli/latest/reference/ssm/create-association.html)）。
+
+```bash
+aws ssm create-association \
+  --association-name SecTools-Install \
+  --name arn:aws:ssm:ap-northeast-1:987654312345:document/SecTools-Install \
+  --targets Key=tag:SecTools,Values=enabled \
+  --schedule-expression "rate(1 day)" \
+  --compliance-severity HIGH \
+  --region ap-northeast-1
+```
+
+- `--name` には、共有されたドキュメントの ARN をそのまま指定します。
+- `--targets` をタグにしておくと、タグを付けたサーバーだけが対象になります。全サーバーを対象にする場合は `Key=InstanceIds,Values=*` にします。
+- コンソールでは、Systems Manager の「State Manager」で「関連付けの作成」を選び、同じ内容を入力します（[Creating associations](https://docs.aws.amazon.com/systems-manager/latest/userguide/state-manager-associations-creating.html)）。
+
+### テスト手順（State Manager 方式）
+
+1. 踏み台側の S3、バケットポリシー、SSM ドキュメントの共有と、子アカウントの `SecToolsEc2Role` を用意する。内容は Lambda 方式と同じです。
+2. 子アカウントで関連付けを作成する。
+3. タグ `SecTools` = `enabled` と `SecToolsEc2Role` を付けて、テスト用サーバーを起動する。
+4. 数分待ち、サーバーにマーカーファイルができたことを確認する。
+5. State Manager の画面で、関連付けの実行履歴が成功になっていることを確認する。
+
+### 注意点（State Manager 方式）
+
+- 権限: 関連付けを作れる人は、対象サーバーを管理者権限で操作できることになります。作成できる人を、信頼できる管理者に限ります。
+- タグの付け忘れ: タグのないサーバーには入りません。タグを外すと、そのサーバーでは実行されなくなります。
+- 定期実行: スケジュールのたびにインストールスクリプトが動きます。「導入済みならスキップ」の作りが前提です。間隔は 30 分以上、31 日未満で指定します（[Reference: Cron and rate expressions for Systems Manager](https://docs.aws.amazon.com/systems-manager/latest/userguide/reference-cron-and-rate-expressions.html)）。
+- ツールの更新: S3 のファイルを差し替えるだけで、ドキュメントの更新は基本的に不要です。ドキュメントを更新する場合、共有先では常に既定のバージョンが実行され、更新をきっかけにした再実行は起きません。すぐ反映したいときは、子アカウントで関連付けを手動で適用します（[Understanding how State Manager works](https://docs.aws.amazon.com/systems-manager/latest/userguide/state-manager-about.html)）。
+- 台数が多い場合: `--max-concurrency` で、同時に実行する台数を調整します。
+- 失敗の検知: 結果は State Manager の画面で確認します。通知が必要になったら、EventBridge で失敗のイベントを拾って通知します。
+
 ## 参考資料
 
 - [Command document plugin reference](https://docs.aws.amazon.com/systems-manager/latest/userguide/documents-command-ssm-plugin-reference.html): `aws:downloadContent` と `onFailure` の仕様
@@ -628,3 +700,10 @@ cat response.json
 * [What is IAM Roles Anywhere?](https://docs.aws.amazon.com/rolesanywhere/latest/userguide/introduction.html): AWS の外からの認証
 * [Control access to Lambda function URLs](https://docs.aws.amazon.com/lambda/latest/dg/urls-auth.html): 関数 URL の認証タイプ
 * [Connecting inbound interface VPC endpoints for Lambda](https://docs.aws.amazon.com/us_en/lambda/latest/dg/configuration-vpc-endpoints.html): インターネットを通さない呼び出し
+
+- [AWS Systems Manager State Manager](https://docs.aws.amazon.com/systems-manager/latest/userguide/systems-manager-state.html): State Manager と関連付けの概要、料金
+- [Understanding how State Manager works](https://docs.aws.amazon.com/systems-manager/latest/userguide/state-manager-about.html): 関連付けが実行されるタイミング
+- [Understanding targets and rate controls in State Manager associations](https://docs.aws.amazon.com/systems-manager/latest/userguide/systems-manager-state-manager-targets-and-rate-controls.html): タグによるターゲット指定
+- [Creating associations](https://docs.aws.amazon.com/systems-manager/latest/userguide/state-manager-associations-creating.html): 関連付けの作成手順と共有ドキュメントのバージョン
+- [create-association](https://docs.aws.amazon.com/cli/latest/reference/ssm/create-association.html): CLI のオプション
+- [Reference: Cron and rate expressions for Systems Manager](https://docs.aws.amazon.com/systems-manager/latest/userguide/reference-cron-and-rate-expressions.html): スケジュールの書式
